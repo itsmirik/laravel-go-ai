@@ -100,6 +100,9 @@ type Response struct {
 	Model    string
 	// Raw is the final step's HTTP response.
 	Raw *httpclient.Response
+	// ConversationID is the stored conversation the prompt belongs to, when
+	// it was prompted with [ForUser], [Continue], or a related option.
+	ConversationID string
 }
 
 // String returns the response's text.

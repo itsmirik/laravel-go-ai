@@ -74,7 +74,8 @@ type promptOptions struct {
 	toolsSet bool
 	then     []func(*Response)
 	// dimensions is the vector size [Embed] asks for.
-	dimensions int
+	dimensions   int
+	conversation *conversation
 }
 
 // Then calls fn with the whole response once a [Stream] or

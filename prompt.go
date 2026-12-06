@@ -69,16 +69,20 @@ func run(ctx context.Context, agent Agent, prompt string, schema *jsonschema.Sch
 		return nil, err
 	}
 	options := resolveOptions(agent, opts)
-	if faked, ok := s.fakes.answer(agent, prompt, schema); ok {
-		if faked.err != nil || send == nil {
-			return faked.response, faked.err
-		}
-
-		return finish(&emitter{send: send}, faked.response, options)
-	}
-	messages, err := history(ctx, agent, options)
+	open, stored, err := openConversation(ctx, agent, options)
 	if err != nil {
 		return nil, err
+	}
+	if faked, ok := s.fakes.answer(agent, prompt, schema); ok {
+		return finishFake(ctx, open, prompt, faked, send, options)
+	}
+	messages := stored
+	if open == nil {
+		if messages, err = history(ctx, agent, options); err != nil {
+			return nil, err
+		}
+	} else if _, ok := agent.(Conversational); ok {
+		return nil, fmt.Errorf("ai: %T loads its own messages, so it can't also be a remembered conversation", agent)
 	}
 	messages = append(messages, UserMessage(prompt))
 	tools := options.tools
@@ -94,6 +98,12 @@ func run(ctx context.Context, agent Agent, prompt string, schema *jsonschema.Sch
 		out := &emitter{send: send}
 		response, err := runOn(ctx, s.config, target, agent.Instructions(), messages, tools, schema, options.Options, out)
 		if err == nil {
+			if open != nil {
+				if response, err = remember(ctx, open, prompt, response); err != nil {
+					return nil, err
+				}
+			}
+
 			return finish(out, response, options)
 		}
 		if !failsOver(err) || out.started {
@@ -103,6 +113,25 @@ func run(ctx context.Context, agent Agent, prompt string, schema *jsonschema.Sch
 	}
 
 	return nil, lastErr
+}
+
+// finishFake answers a faked prompt, remembering it like a real one.
+func finishFake(ctx context.Context, open *rememberedConversation, prompt string, faked fakeAnswer, send func(StreamEvent) error, options promptOptions) (*Response, error) {
+	if faked.err != nil {
+		return nil, faked.err
+	}
+	response := faked.response
+	if open != nil {
+		var err error
+		if response, err = remember(ctx, open, prompt, response); err != nil {
+			return nil, err
+		}
+	}
+	if send == nil {
+		return response, nil
+	}
+
+	return finish(&emitter{send: send}, response, options)
 }
 
 // finish ends a streamed response and calls its Then callbacks.
