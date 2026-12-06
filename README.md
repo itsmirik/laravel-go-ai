@@ -96,6 +96,29 @@ For a one-off agent, skip the type:
 response, err := ai.Prompt(ctx, ai.NewAgent("You translate to French."), "Good morning")
 ```
 
+## Conversations
+
+Store a conversation in the database and continue it later, as laravel/ai's `RemembersConversations` does. Add the migration once; it creates laravel/ai's own `agent_conversations` and `agent_conversation_messages` tables:
+
+```go
+Migrations: append(migrations.All, ai.ConversationsMigration),
+```
+
+Start a conversation for a user, and continue it with the ID the response carries:
+
+```go
+response, err := ai.Prompt(ctx, agents.SalesCoach{}, "Help me open the call.", ai.ForUser(user))
+id := response.ConversationID
+
+response, err = ai.Prompt(ctx, agents.SalesCoach{}, "And if they say it's too expensive?", ai.Continue(id, user))
+```
+
+- `ai.ContinueLastConversation(user)` continues the user's newest conversation with that agent, or starts one.
+- `ai.ContinueOrStart(id, user)` continues `id`, or starts a conversation when `id` is empty, such as from a request.
+- `ai.ForParticipant(team)` works for any model with an integer `ID`.
+
+Each prompt sends the newest 100 stored messages, tool calls and results included. `Continue` returns `ai.ErrConversationNotOwned` for someone else's conversation and `ai.ErrConversationNotFound` for an unknown ID, so an ID taken from a request is safe to pass. Faked agents are remembered too, so tests see stored conversations. A conversation's title is its first prompt cut to 50 characters; laravel/ai can also ask the model for a title, which isn't ported yet.
+
 ## Tools
 
 A tool's input is a struct. Its fields become the JSON schema the model sees, and a `Rules` method adds Laravel validation:
@@ -206,7 +229,7 @@ To test against the real gateways instead, fake the HTTP client with `httpclient
 
 ## Compared with laravel/ai
 
-This first release covers agents, tools, structured output, streaming, failover, embeddings, and fakes. Not ported yet: stored conversations, queueing and broadcasting, tool approvals, images, audio, transcription, reranking, files and vector stores, provider tools such as web search, sub-agents, and middleware.
+Covered: agents, tools, structured output, streaming, failover, embeddings, stored conversations, and fakes. Not ported yet: queueing and broadcasting, tool approvals, images, audio, transcription, reranking, files and vector stores, provider tools such as web search, sub-agents, and middleware.
 
 A few things work differently:
 
