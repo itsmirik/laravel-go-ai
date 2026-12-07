@@ -14,6 +14,7 @@ const (
 	conversationsTable = "agent_conversations"
 	messagesTable      = "agent_conversation_messages"
 	statusCompleted    = "completed"
+	statusPaused       = "paused"
 )
 
 // ConversationsMigration creates the tables remembered conversations are
@@ -76,6 +77,10 @@ type storedToolCall struct {
 	ResultID  *string         `json:"result_id"`
 	Result    *string         `json:"result,omitempty"`
 	Failed    bool            `json:"failed,omitempty"`
+	Denied    bool            `json:"denied,omitempty"`
+	// ApprovalReason is present, possibly null, on a call that waited for
+	// approval, as laravel/ai marks it.
+	ApprovalReason json.RawMessage `json:"approval_reason,omitempty"`
 }
 
 type messageRow struct {
@@ -165,6 +170,7 @@ func (s conversationStore) storeAssistantMessage(ctx context.Context, open *reme
 
 	return s.insertMessage(ctx, open, db.Values{
 		"role": string(RoleAssistant), "content": response.Text, "steps": string(steps), "usage": string(usage), "meta": string(meta),
+		"status": statusFor(response),
 	})
 }
 
@@ -186,21 +192,30 @@ func (conversationStore) insertMessage(ctx context.Context, open *rememberedConv
 	return err
 }
 
+// statusFor is a stored assistant message's status.
+func statusFor(response *Response) string {
+	if len(response.PendingApprovals) > 0 {
+		return statusPaused
+	}
+
+	return statusCompleted
+}
+
 // stepsFor is a response's steps in laravel/ai's format, each tool call
-// carrying its result.
+// carrying its result or, while it waits for approval, its reason.
 func stepsFor(response *Response) []storedStep {
 	if len(response.Steps) == 0 {
-		return []storedStep{newStoredStep(response.Text, nil, nil)}
+		return []storedStep{newStoredStep(response.Text, nil, nil, nil)}
 	}
 	steps := make([]storedStep, 0, len(response.Steps))
 	for _, step := range response.Steps {
-		steps = append(steps, newStoredStep(step.Text, step.ToolCalls, step.ToolResults))
+		steps = append(steps, newStoredStep(step.Text, step.ToolCalls, step.ToolResults, response.PendingApprovals))
 	}
 
 	return steps
 }
 
-func newStoredStep(text string, calls []ToolCall, results []ToolResult) storedStep {
+func newStoredStep(text string, calls []ToolCall, results []ToolResult, pending []PendingApproval) storedStep {
 	stored := storedStep{Content: text, ToolCalls: []storedToolCall{}, ReplayBlocks: []any{}, ProviderToolCalls: []any{}}
 	for _, call := range calls {
 		arguments := call.Arguments
@@ -209,8 +224,10 @@ func newStoredStep(text string, calls []ToolCall, results []ToolResult) storedSt
 		}
 		entry := storedToolCall{ID: call.ID, Name: call.Name, Arguments: arguments}
 		if i := slices.IndexFunc(results, func(r ToolResult) bool { return r.ID == call.ID }); i >= 0 {
-			result := results[i].Result
-			entry.Result, entry.Failed = &result, results[i].Failed
+			entry = entry.withResult(results[i])
+		}
+		if i := slices.IndexFunc(pending, func(p PendingApproval) bool { return p.ID == call.ID }); i >= 0 {
+			entry.ApprovalReason = approvalReasonJSON(pending[i].Reason)
 		}
 		stored.ToolCalls = append(stored.ToolCalls, entry)
 	}
@@ -262,7 +279,7 @@ func assistantTurn(row messageRow) ([]Message, error) {
 				continue // A call without a result can't be replayed: the model would wait for its answer.
 			}
 			message.ToolCalls = append(message.ToolCalls, ToolCall{ID: call.ID, Name: call.Name, Arguments: call.Arguments})
-			results = append(results, ToolResult{ID: call.ID, Name: call.Name, Result: *call.Result, Failed: call.Failed})
+			results = append(results, ToolResult{ID: call.ID, Name: call.Name, Result: *call.Result, Failed: call.Failed, Denied: call.Denied})
 		}
 		if message.Content != "" || len(message.ToolCalls) > 0 {
 			messages = append(messages, message)

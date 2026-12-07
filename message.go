@@ -52,6 +52,8 @@ type ToolResult struct {
 	// Failed reports that the tool returned an error, or that its arguments
 	// were invalid or the tool doesn't exist.
 	Failed bool
+	// Denied reports that a person rejected the call; see [Reject].
+	Denied bool
 }
 
 // Usage counts the tokens of one or more requests.
@@ -103,6 +105,9 @@ type Response struct {
 	// ConversationID is the stored conversation the prompt belongs to, when
 	// it was prompted with [ForUser], [Continue], or a related option.
 	ConversationID string
+	// PendingApprovals are tool calls that paused the run until a person
+	// approves or rejects them with [Resume].
+	PendingApprovals []PendingApproval
 }
 
 // String returns the response's text.

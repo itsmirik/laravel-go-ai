@@ -64,74 +64,78 @@ func Prompt(ctx context.Context, agent Agent, prompt string, opts ...Option) (*R
 // output matching schema when it is set. With send, it streams the answer's
 // events to send.
 func run(ctx context.Context, agent Agent, prompt string, schema *jsonschema.Schema, opts []Option, send func(StreamEvent) error) (*Response, error) {
-	s, err := stateOf(ctx)
-	if err != nil {
-		return nil, err
-	}
 	options := resolveOptions(agent, opts)
 	open, stored, err := openConversation(ctx, agent, options)
 	if err != nil {
 		return nil, err
 	}
-	if faked, ok := s.fakes.answer(agent, prompt, schema); ok {
-		return finishFake(ctx, open, prompt, faked, send, options)
-	}
-	messages := stored
-	if open == nil {
-		if messages, err = history(ctx, agent, options); err != nil {
-			return nil, err
+	messages := func() ([]Message, error) {
+		if open != nil {
+			return append(stored, UserMessage(prompt)), nil
 		}
-	} else if _, ok := agent.(Conversational); ok {
-		return nil, fmt.Errorf("ai: %T loads its own messages, so it can't also be a remembered conversation", agent)
-	}
-	messages = append(messages, UserMessage(prompt))
-	tools := options.tools
-	if !options.toolsSet {
-		if withTools, ok := agent.(HasTools); ok {
-			tools = withTools.Tools()
-		}
-	}
+		earlier, err := history(ctx, agent, options)
 
-	targets := append([]Target{{Provider: options.Provider, Model: options.Model}}, options.Failover...)
-	var lastErr error
-	for _, target := range targets {
-		out := &emitter{send: send}
-		response, err := runOn(ctx, s.config, target, agent.Instructions(), messages, tools, schema, options.Options, out)
-		if err == nil {
-			if open != nil {
-				if response, err = remember(ctx, open, prompt, response); err != nil {
-					return nil, err
-				}
-			}
-
-			return finish(out, response, options)
-		}
-		if !failsOver(err) || out.started {
-			return nil, err
-		}
-		lastErr = err
+		return append(earlier, UserMessage(prompt)), err
 	}
-
-	return nil, lastErr
-}
-
-// finishFake answers a faked prompt, remembering it like a real one.
-func finishFake(ctx context.Context, open *rememberedConversation, prompt string, faked fakeAnswer, send func(StreamEvent) error, options promptOptions) (*Response, error) {
-	if faked.err != nil {
-		return nil, faked.err
+	response, out, err := generate(ctx, agent, prompt, schema, options, messages, send)
+	if err != nil {
+		return nil, err
 	}
-	response := faked.response
 	if open != nil {
-		var err error
 		if response, err = remember(ctx, open, prompt, response); err != nil {
 			return nil, err
 		}
 	}
-	if send == nil {
-		return response, nil
+
+	return finish(out, response, options)
+}
+
+// generate answers messages with the agent's fake, or with its provider and
+// failover targets. messages is only called when no fake answers. It
+// returns the emitter that streamed the answer, for [finish].
+func generate(ctx context.Context, agent Agent, prompt string, schema *jsonschema.Schema, options promptOptions, messages func() ([]Message, error), send func(StreamEvent) error) (*Response, *emitter, error) {
+	s, err := stateOf(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	if faked, ok := s.fakes.answer(agent, prompt, schema); ok {
+		return faked.response, &emitter{send: send}, faked.err
+	}
+	if _, ok := agent.(Conversational); ok && options.conversation != nil {
+		return nil, nil, fmt.Errorf("ai: %T loads its own messages, so it can't also be a remembered conversation", agent)
+	}
+	conversation, err := messages()
+	if err != nil {
+		return nil, nil, err
+	}
+	tools := toolsFor(agent, options)
+	targets := append([]Target{{Provider: options.Provider, Model: options.Model}}, options.Failover...)
+	var lastErr error
+	for _, target := range targets {
+		out := &emitter{send: send}
+		response, err := runOn(ctx, s.config, target, agent.Instructions(), conversation, tools, schema, options.Options, out)
+		if err == nil {
+			return response, out, nil
+		}
+		if !failsOver(err) || out.started {
+			return nil, nil, err
+		}
+		lastErr = err
 	}
 
-	return finish(&emitter{send: send}, response, options)
+	return nil, nil, lastErr
+}
+
+// toolsFor returns the tools the agent may call in this prompt.
+func toolsFor(agent Agent, options promptOptions) []Tool {
+	if options.toolsSet {
+		return options.tools
+	}
+	if withTools, ok := agent.(HasTools); ok {
+		return withTools.Tools()
+	}
+
+	return options.tools
 }
 
 // finish ends a streamed response and calls its Then callbacks.
@@ -225,6 +229,11 @@ func runOn(ctx context.Context, cfg Config, target Target, instructions string, 
 			if err := out.emit(StreamEvent{Type: EventToolCall, ToolCall: &call}); err != nil {
 				return nil, err
 			}
+			if pending := approvalFor(ctx, tools, call); pending != nil {
+				response.PendingApprovals = append(response.PendingApprovals, *pending)
+
+				continue
+			}
 			toolResult := runTool(ctx, tools, call)
 			if err := out.emit(StreamEvent{Type: EventToolResult, ToolResult: &toolResult}); err != nil {
 				return nil, err
@@ -234,8 +243,8 @@ func runOn(ctx context.Context, cfg Config, target Target, instructions string, 
 		response.Steps = append(response.Steps, step)
 		response.Usage = response.Usage.add(step.Usage)
 		response.Text, response.Raw = step.Text, step.Raw
-		if len(step.ToolCalls) == 0 {
-			break
+		if len(step.ToolCalls) == 0 || len(response.PendingApprovals) > 0 {
+			break // A pending approval pauses the run until Resume.
 		}
 		conversation = append(conversation,
 			Message{Role: RoleAssistant, Content: step.Text, ToolCalls: step.ToolCalls, replay: step.replay},
