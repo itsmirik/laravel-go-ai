@@ -140,6 +140,30 @@ var closeRate = ai.NewTool("close_rate", "Returns a team's close rate this quart
 
 The model calls tools until it answers, up to `MaxSteps` requests (by default 1.5 per tool, at most 25, as in laravel/ai). Invalid arguments, unknown tools, and errors go back to the model as text so it can correct itself: a failing tool returns `"The tool call failed: <error>"` instead of failing the prompt.
 
+### Tool approvals
+
+Wrap a tool so the run pauses before calling it until a person decides, as laravel/ai's approvable tools do:
+
+```go
+refund := ai.RequireApproval(tools.Refund(), "Refunds move real money.")
+
+// Or only for some calls:
+refund = ai.RequireApprovalIf(tools.Refund(), func(ctx context.Context, in tools.RefundInput) (string, bool) {
+	return "Refunds over $100 need approval.", in.Amount > 100
+})
+```
+
+A paused response lists `PendingApprovals` (id, tool, arguments, reason); other tools in the same step still run. Show them to the user, then resume the stored conversation with their decisions:
+
+```go
+response, err := ai.Resume(ctx, agents.Support{}, ai.Decisions{
+	"toolu_1": ai.Approve(),
+	// ai.Reject("Refunds need a manager."), ai.Edit(map[string]any{"amount": 10}),
+}, ai.Continue(conversationID, user))
+```
+
+`ai.ApproveAll()` and `ai.RejectAll(reason)` decide every pending call; the key `"*"` decides the rest. A rejection with a reason is sent to the model, which continues; a rejection without one ends the turn without asking the model again. Decisions that don't match the pending calls return an `*ai.ApprovalMismatchError` listing them. Resuming needs a [stored conversation](#conversations), and the paused turn is stored as laravel/ai stores it (`paused`, then completed in place). Streaming a resumed run isn't supported yet: `Resume` returns the whole response.
+
 ## Structured output
 
 `PromptAs` asks for JSON matching a struct and decodes it:
@@ -229,7 +253,7 @@ To test against the real gateways instead, fake the HTTP client with `httpclient
 
 ## Compared with laravel/ai
 
-Covered: agents, tools, structured output, streaming, failover, embeddings, stored conversations, and fakes. Not ported yet: queueing and broadcasting, tool approvals, images, audio, transcription, reranking, files and vector stores, provider tools such as web search, sub-agents, and middleware.
+Covered: agents, tools, structured output, streaming, failover, embeddings, stored conversations, tool approvals, and fakes. Not ported yet: queueing and broadcasting, images, audio, transcription, reranking, files and vector stores, provider tools such as web search, sub-agents, and middleware.
 
 A few things work differently:
 
